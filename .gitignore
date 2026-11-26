@@ -16,3 +16,5 @@ admin_config.php
 # Temporary files
 *.log
 *.tar.gz
+.DS_Store
+Thumbs.db
