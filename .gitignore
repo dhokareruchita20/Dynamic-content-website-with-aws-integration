@@ -1,0 +1,18 @@
+# Dependencies
+vendor/
+
+# Uploaded images
+uploads/
+
+# Private configuration
+.env
+db_config.php
+admin_config.php
+
+# AWS credentials
+.aws/
+*.pem
+
+# Temporary files
+*.log
+*.tar.gz

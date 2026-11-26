@@ -1,95 +1,114 @@
+
 <?php
-require 'vendor/autoload.php';
+require __DIR__ . '/vendor/autoload.php';
+
 use Aws\S3\S3Client;
 
-// Instantiate an Amazon S3 client.
-$s3Client = new S3Client([
-    'version' => 'latest',
-    'region'  => 'ap-south-1',
-    'credentials' => [
-        'key'    => '***********',     // Add your access key here
-        'secret' => '********'  // Add your secret key here
-    ]
+if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+    exit("Invalid request");
+}
+
+$name = trim($_POST["name"] ?? "");
+
+if ($name === "" || !isset($_FILES["anyfile"])) {
+    exit("Name and image are required.");
+}
+
+$file = $_FILES["anyfile"];
+
+if ($file["error"] !== UPLOAD_ERR_OK) {
+    exit("File upload error.");
+}
+
+if ($file["size"] > 10 * 1024 * 1024) {
+    exit("Maximum file size is 10 MB.");
+}
+
+$finfo = new finfo(FILEINFO_MIME_TYPE);
+$mime = $finfo->file($file["tmp_name"]);
+
+$allowed = [
+    "image/jpeg" => "jpg",
+    "image/png"  => "png",
+    "image/gif"  => "gif"
+];
+
+if (!isset($allowed[$mime])) {
+    exit("Only JPG, PNG and GIF images are allowed.");
+}
+
+$extension = $allowed[$mime];
+$filename = bin2hex(random_bytes(16)) . "." . $extension;
+
+$localPath = __DIR__ . "/uploads/" . $filename;
+
+if (!move_uploaded_file($file["tmp_name"], $localPath)) {
+    exit("Could not save uploaded file.");
+}
+
+try {
+    // AWS credentials are automatically obtained from EC2 IAM Role.
+    $s3 = new S3Client([
+        "version" => "latest",
+        "region"  => "ap-south-1"
+    ]);
+
+    $bucket = "ruchi-dynamic-image-storage-2026";
+
+    $s3->putObject([
+        "Bucket"      => $bucket,
+        "Key"         => $filename,
+        "SourceFile"  => $localPath,
+        "ContentType" => $mime
+    ]);
+
+    $config = require "/var/www/private/db_config.php";
+
+    $conn = new mysqli(
+        $config["host"],
+        $config["username"],
+        $config["password"],
+        $config["dbname"],
+        $config["port"]
+    );
+
+    if ($conn->connect_error) {
+        throw new Exception("Database connection failed.");
+    }
+
+    $s3url = "s3://" . $bucket . "/" . $filename;
+$cmd = $s3->getCommand('GetObject', [
+    'Bucket' => $bucket,
+    'Key' => $filename
 ]);
 
-// Check if the form was submitted
-if ($_SERVER["REQUEST_METHOD"] == "POST") {
-    // Check if file was uploaded without errors
-    if (isset($_FILES["anyfile"]) && $_FILES["anyfile"]["error"] == 0) {
-        $allowed = array("jpg" => "image/jpg", "jpeg" => "image/jpeg", "gif" => "image/gif", "png" => "image/png");
-        $filename = $_FILES["anyfile"]["name"];
-        $filetype = $_FILES["anyfile"]["type"];
-        $filesize = $_FILES["anyfile"]["size"];
+$request = $s3->createPresignedRequest($cmd, '+1 hour');
+$imageUrl = (string) $request->getUri();
+    $cdnurl = "";
 
-        // Validate file extension
-        $ext = pathinfo($filename, PATHINFO_EXTENSION);
-        if (!array_key_exists($ext, $allowed)) die("Error: Please select a valid file format.");
+    $stmt = $conn->prepare(
+        "INSERT INTO posts (name, s3url, cdnurl) VALUES (?, ?, ?)"
+    );
 
-        // Validate file size - 10MB maximum
-        $maxsize = 10 * 1024 * 1024;
-        if ($filesize > $maxsize) die("Error: File size is larger than the allowed limit.");
+    $stmt->bind_param("sss", $name, $s3url, $cdnurl);
+    $stmt->execute();
 
-        // Validate type of the file
-        if (in_array($filetype, $allowed)) {
-            // Check whether file exists before uploading it
-            if (file_exists("uploads/" . $filename)) {
-                echo $filename . " already exists.";
-            } else {
-                if (move_uploaded_file($_FILES["anyfile"]["tmp_name"], "uploads/" . $filename)) {
-                    $bucket = 'uploadimagedat';              // Add your bucket name here
-                    $file_Path = __DIR__ . '/uploads/' . $filename;
-                    $key = basename($file_Path);
+    echo "Image uploaded successfully!<br>";
+echo "Database record saved successfully!<br>";
+echo "<img src='" . htmlspecialchars($imageUrl, ENT_QUOTES, 'UTF-8') . "' width='300'>";
 
-                    try {
-                        $result = $s3Client->putObject([
-                            'Bucket' => $bucket,
-                            'Key'    => $key,
-                            'Body'   => fopen($file_Path, 'r'),
-                            'ACL'    => 'public-read', // Make file public
-                        ]);
+    $stmt->close();
+    $conn->close();
 
-                        echo "Image uploaded successfully. Image path is: " . $result->get('ObjectURL');
-                        echo "<img src=" . $result->get('ObjectURL') . "></img>";
+    unlink($localPath);
 
-                        $urls3 = $result->get('ObjectURL');
-                        $cfurl = str_replace("https://uploadimagedat.s3.ap-south-1.amazonaws.com", "https://d16772z83xi631.cloudfront.net", $urls3);
-                        echo $cfurl;
-
-                        $name = $_POST["name"];
-                        $servername = "database-1.c30i06gqged0.ap-south-1.rds.amazonaws.com";
-                        $username = "root";
-                        $password = "Pass1234";
-                        $dbname = "instagram";
-
-                        // Create connection
-                        $conn = mysqli_connect($servername, $username, $password, $dbname);
-
-                        // Check connection
-                        if (!$conn) {
-                            die("Connection failed: " . mysqli_connect_error());
-                        }
-
-                        $sql = "INSERT INTO posts(name, s3url, cdnurl) VALUES('$name', '$urls3', '$cfurl')";
-                        if (mysqli_query($conn, $sql)) {
-                            echo "New record created successfully";
-                        } else {
-                            echo "Error: " . $sql . "<br>" . mysqli_error($conn);
-                        }
-
-                        mysqli_close($conn);
-                    } catch (Aws\S3\Exception\S3Exception $e) {
-                        echo "There was an error uploading the file.\n";
-                        echo $e->getMessage();
-                    }
-                } else {
-                    echo "File is not uploaded";
-                }
-            }
-        } else {
-            echo "Error: There was a problem uploading your file. Please try again.";
-        }
-    } else {
-        echo "Error: " . $_FILES["anyfile"]["error"];
+} catch (Throwable $e) {
+    if (file_exists($localPath)) {
+        unlink($localPath);
     }
+
+    error_log($e->getMessage());
+    http_response_code(500);
+    echo "Upload failed. Please check server logs.";
 }
 ?>
